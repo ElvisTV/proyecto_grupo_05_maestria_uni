@@ -1,0 +1,17 @@
+# Entornos virtuales locales
+.venv/
+.venv312/
+venv/
+env/
+
+# Archivos generados por Python
+__pycache__/
+*.py[cod]
+
+# Registros de ejecución
+logs/
+session_log.csv
+session_log_events.csv
+
+# Configuración local de editores
+.vscode/

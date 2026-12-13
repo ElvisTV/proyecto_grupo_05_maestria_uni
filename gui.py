@@ -20,6 +20,11 @@ from typing import Optional
 
 import cv2
 import numpy as np
+
+# MediaPipe must be loaded before PyQt5 on Windows. Some MediaPipe wheels
+# otherwise fail to load their native DLL when Qt has already been imported.
+from mediapipe_detector import MediaPipeFaceMeshDetector, FaceMeshResult
+
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
 from PyQt5.QtWidgets import (
@@ -30,7 +35,6 @@ from PyQt5.QtWidgets import (
 )
 
 import utils
-from mediapipe_detector import MediaPipeFaceMeshDetector, FaceMeshResult
 from detector import DrowsinessDetector, DetectionSettings, DriverStatus, FrameMetrics
 from alarm import AlarmManager
 from logger import CSVLogger
