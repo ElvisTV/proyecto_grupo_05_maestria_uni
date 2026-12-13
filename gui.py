@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import sys
 import time
+import math
+import os
 from datetime import datetime
 from typing import Optional
 
@@ -28,13 +30,17 @@ from mediapipe_detector import (
     MediaPipePoseDetector, PoseResult,
 )
 
-from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
-from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QRectF, QPoint
+from PyQt5.QtGui import (
+    QImage, QPixmap, QFont, QColor, QPainter, QPen, QBrush,
+    QPolygon,
+)
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFrame, QPushButton, QListWidget, QListWidgetItem,
     QDialog, QDoubleSpinBox, QSpinBox, QSlider, QCheckBox, QComboBox,
     QFormLayout, QDialogButtonBox, QGraphicsDropShadowEffect, QSizePolicy,
+    QScrollArea,
 )
 
 import utils
@@ -50,6 +56,7 @@ from settings import AppSettings
 COLOR_BG = "#15181f"
 COLOR_CARD = "#1f232d"
 COLOR_CARD_BORDER = "#2b303c"
+COLOR_TEAL = "#2dd4bf"
 COLOR_BLUE = "#3b82f6"
 COLOR_GREEN = "#22c55e"
 COLOR_ORANGE = "#f59e0b"
@@ -363,6 +370,187 @@ class StatCard(QFrame):
             self.value_label.setStyleSheet(f"color: {color};")
 
 
+class PanelFrame(QFrame):
+    """Figma-style panel with a title, optional subtitle and body layout."""
+
+    def __init__(self, title: str, subtitle: str = "") -> None:
+        super().__init__()
+        self.setObjectName("panel")
+        self.outer = QVBoxLayout(self)
+        self.outer.setContentsMargins(16, 14, 16, 16)
+        self.outer.setSpacing(10)
+
+        header = QVBoxLayout()
+        header.setSpacing(2)
+        title_label = QLabel(title)
+        title_label.setObjectName("panelTitle")
+        header.addWidget(title_label)
+        if subtitle:
+            subtitle_label = QLabel(subtitle)
+            subtitle_label.setObjectName("panelSubtitle")
+            header.addWidget(subtitle_label)
+        self.outer.addLayout(header)
+
+        self.body = QVBoxLayout()
+        self.body.setSpacing(10)
+        self.outer.addLayout(self.body, stretch=1)
+
+
+class MetricTile(QFrame):
+    """Compact metric tile matching the visual language of the reference."""
+
+    def __init__(self, title: str, value: str = "--", hint: str = "") -> None:
+        super().__init__()
+        self.setObjectName("metricTile")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(2)
+
+        self.title_label = QLabel(title.upper())
+        self.title_label.setObjectName("metricTitle")
+        self.value_label = QLabel(value)
+        self.value_label.setObjectName("metricValue")
+        self.hint_label = QLabel(hint)
+        self.hint_label.setObjectName("metricHint")
+
+        layout.addWidget(self.title_label)
+        layout.addWidget(self.value_label)
+        layout.addWidget(self.hint_label)
+
+    def set_value(self, value: str, hint: Optional[str] = None,
+                  color: Optional[str] = None) -> None:
+        self.value_label.setText(value)
+        if hint is not None:
+            self.hint_label.setText(hint)
+        self.value_label.setStyleSheet(
+            f"color: {color};" if color else ""
+        )
+
+
+class RiskGauge(QWidget):
+    """Small arc gauge for the existing fatigue score (0-100)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._value = 0.0
+        self.setMinimumHeight(145)
+
+    def set_value(self, value: float) -> None:
+        self._value = max(0.0, min(100.0, value))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+
+        rect = QRectF(22, 15, max(1, self.width() - 44),
+                      max(1, self.height() - 30))
+        background = QPen(QColor("#2b3946"), 14, Qt.SolidLine,
+                          Qt.RoundCap)
+        painter.setPen(background)
+        painter.drawArc(rect, 225 * 16, -270 * 16)
+
+        if self._value >= 70:
+            color = COLOR_RED
+        elif self._value >= 40:
+            color = COLOR_ORANGE
+        else:
+            color = COLOR_TEAL
+        painter.setPen(QPen(QColor(color), 14, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(rect, 225 * 16,
+                        int(-270 * 16 * self._value / 100.0))
+
+        painter.setPen(QColor(COLOR_TEXT))
+        painter.setFont(QFont("Segoe UI", 25, QFont.Bold))
+        painter.drawText(QRectF(0, 48, self.width(), 38), Qt.AlignCenter,
+                         f"{self._value:.0f}")
+
+        painter.setPen(QColor(color))
+        painter.setFont(QFont("Segoe UI", 10, QFont.DemiBold))
+        label = "Alarma" if self._value >= 70 else (
+            "Atención" if self._value >= 40 else "Nivel normal"
+        )
+        painter.drawText(QRectF(0, 86, self.width(), 24), Qt.AlignCenter,
+                         label)
+
+
+class EarChartWidget(QWidget):
+    """Lightweight EAR chart implemented with QPainter; no new dependency."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.values: list[float] = []
+        self.threshold = 0.21
+        self.setMinimumHeight(145)
+
+    def set_data(self, values: list[float], threshold: float) -> None:
+        self.values = values[-120:]
+        self.threshold = threshold
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        plot = self.rect().adjusted(2, 4, -2, -4)
+        painter.fillRect(plot, QBrush(QColor("#0d151b")))
+
+        painter.setPen(QPen(QColor("#24333f"), 1))
+        for fraction in (0.25, 0.5, 0.75):
+            y = plot.top() + int(plot.height() * fraction)
+            painter.drawLine(plot.left(), y, plot.right(), y)
+
+        max_ear = 0.5
+        threshold_y = plot.bottom() - int(
+            (min(max(self.threshold, 0.0), max_ear) / max_ear)
+            * plot.height()
+        )
+        painter.setPen(QPen(QColor(COLOR_ORANGE), 1, Qt.DashLine))
+        painter.drawLine(plot.left(), threshold_y, plot.right(), threshold_y)
+
+        if len(self.values) < 2:
+            return
+
+        polyline = QPolygon()
+        for index, value in enumerate(self.values):
+            x = plot.left() + int(index / (len(self.values) - 1) * plot.width())
+            normalized = min(max(value, 0.0), max_ear) / max_ear
+            y = plot.bottom() - int(normalized * plot.height())
+            polyline.append(QPoint(x, y))
+        painter.setPen(QPen(QColor(COLOR_TEAL), 2))
+        painter.drawPolyline(polyline)
+
+
+class TimelineWidget(QWidget):
+    """Compact recent-state timeline using already computed DriverStatus values."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.statuses: list[DriverStatus] = []
+        self.setMinimumHeight(28)
+
+    def set_statuses(self, statuses: list[DriverStatus]) -> None:
+        self.statuses = statuses[-80:]
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        bar = QRectF(2, 5, max(1, self.width() - 4), 16)
+        painter.setBrush(QColor("#26333e"))
+        painter.setPen(Qt.NoPen)
+        painter.drawRoundedRect(bar, 8, 8)
+        if not self.statuses:
+            return
+
+        segment_width = bar.width() / len(self.statuses)
+        for index, status in enumerate(self.statuses):
+            color = STATUS_COLORS.get(status, COLOR_SUBTEXT)
+            segment = QRectF(bar.left() + index * segment_width,
+                             bar.top(), segment_width + 1, bar.height())
+            painter.setBrush(QColor(color))
+            painter.drawRect(segment)
+
+
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
@@ -371,8 +559,9 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AI Driver Drowsiness Detection System")
-        self.resize(1400, 860)
+        self.setWindowTitle("Monitor de somnolencia del conductor")
+        self.resize(1440, 1000)
+        self.setMinimumSize(1120, 760)
 
         self.app_settings = AppSettings.load()
         self.alarm = AlarmManager(
@@ -385,6 +574,8 @@ class MainWindow(QMainWindow):
         self._flash_state = False
         self._last_status: Optional[DriverStatus] = None
         self._session_start = time.time()
+        self._ear_history: list[float] = []
+        self._status_history: list[DriverStatus] = []
 
         self._build_ui()
         self._apply_stylesheet()
@@ -402,44 +593,82 @@ class MainWindow(QMainWindow):
     # UI construction
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        scroll = QScrollArea()
+        scroll.setObjectName("dashboardScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+
+        dashboard = QWidget()
+        dashboard.setObjectName("dashboard")
+        dashboard.setMinimumWidth(1080)
+        root = QVBoxLayout(dashboard)
+        root.setContentsMargins(24, 20, 24, 28)
+        root.setSpacing(14)
 
         root.addWidget(self._build_header())
 
-        body = QHBoxLayout()
-        body.setSpacing(12)
-        body.addWidget(self._build_camera_panel(), stretch=3)
-        body.addWidget(self._build_sidebar(), stretch=1)
-        root.addLayout(body, stretch=5)
+        main_grid = QGridLayout()
+        main_grid.setHorizontalSpacing(14)
+        main_grid.setVerticalSpacing(14)
+        main_grid.setColumnStretch(0, 3)
+        main_grid.setColumnStretch(1, 1)
+        main_grid.addWidget(self._build_camera_panel(), 0, 0)
 
-        root.addWidget(self._build_event_log(), stretch=2)
+        right_column = QVBoxLayout()
+        right_column.setSpacing(14)
+        right_column.addWidget(self._build_risk_panel())
+        right_column.addWidget(self._build_metrics_panel())
+        main_grid.addLayout(right_column, 0, 1)
+        root.addLayout(main_grid)
+
+        root.addWidget(self._build_history_panel())
+
+        bottom_grid = QGridLayout()
+        bottom_grid.setHorizontalSpacing(14)
+        bottom_grid.setColumnStretch(0, 3)
+        bottom_grid.setColumnStretch(1, 2)
+        bottom_grid.setColumnStretch(2, 2)
+        bottom_grid.addWidget(self._build_event_log(), 0, 0)
+        bottom_grid.addWidget(self._build_calibration_panel(), 0, 1)
+        bottom_grid.addWidget(self._build_rules_panel(), 0, 2)
+        root.addLayout(bottom_grid)
+
+        scroll.setWidget(dashboard)
+        self.setCentralWidget(scroll)
 
     def _build_header(self) -> QFrame:
         header = QFrame()
-        header.setObjectName("headerCard")
-        header.setGraphicsEffect(make_shadow())
+        header.setObjectName("header")
         layout = QHBoxLayout(header)
-        layout.setContentsMargins(20, 12, 20, 12)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(12)
 
-        title = QLabel("AI DRIVER DROWSINESS DETECTION SYSTEM")
-        title.setObjectName("headerTitle")
+        title = QLabel("Monitor de somnolencia del conductor")
+        title.setObjectName("pageTitle")
         layout.addWidget(title)
         layout.addStretch()
 
-        self.fps_label = QLabel("FPS: --")
-        self.fps_label.setObjectName("headerStat")
-        layout.addWidget(self.fps_label)
+        engine = QLabel("●  Motor:  MediaPipe + reglas")
+        engine.setObjectName("engineBadge")
+        layout.addWidget(engine)
 
         self.time_label = QLabel(datetime.now().strftime("%H:%M:%S"))
-        self.time_label.setObjectName("headerStat")
+        self.time_label.setObjectName("clockLabel")
         layout.addWidget(self.time_label)
 
+        self.session_label = QLabel("Sesión 00:00:00")
+        self.session_label.setObjectName("clockLabel")
+        layout.addWidget(self.session_label)
+
         settings_btn = QPushButton("⚙ Settings")
-        settings_btn.setObjectName("settingsButton")
+        export_btn = QPushButton("Exportar CSV")
+        export_btn.setObjectName("secondaryButton")
+        export_btn.clicked.connect(self._open_logs_folder)
+        layout.addWidget(export_btn)
+
+        settings_btn.setText("Calibrar conductor")
+        settings_btn.setObjectName("primaryButton")
         settings_btn.clicked.connect(self._open_settings)
         layout.addWidget(settings_btn)
 
@@ -447,63 +676,142 @@ class MainWindow(QMainWindow):
 
     def _build_camera_panel(self) -> QFrame:
         frame = QFrame()
-        frame.setObjectName("cameraCard")
-        frame.setGraphicsEffect(make_shadow())
+        frame.setObjectName("cameraPanel")
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(10)
+
+        top = QHBoxLayout()
+        self.live_badge = QLabel("●  EN VIVO · Cámara 0")
+        self.live_badge.setObjectName("liveBadge")
+        top.addWidget(self.live_badge)
+        top.addStretch()
+        self.fps_label = QLabel("-- FPS  ·  -- ms")
+        self.fps_label.setObjectName("fpsBadge")
+        top.addWidget(self.fps_label)
+        layout.addLayout(top)
 
         self.camera_label = QLabel("Initializing camera...")
         self.camera_label.setObjectName("cameraFeed")
         self.camera_label.setAlignment(Qt.AlignCenter)
-        self.camera_label.setMinimumSize(640, 480)
+        self.camera_label.setMinimumSize(640, 390)
         self.camera_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout.addWidget(self.camera_label)
+
+        bottom = QHBoxLayout()
+        self.camera_status = QLabel("●  ATENTO")
+        self.camera_status.setObjectName("cameraStatus")
+        bottom.addWidget(self.camera_status)
+        bottom.addStretch()
+        self.pose_label = QLabel("Cabeza: Center  ·  Cuerpo: Center")
+        self.pose_label.setObjectName("poseBadge")
+        bottom.addWidget(self.pose_label)
+        layout.addLayout(bottom)
         return frame
 
-    def _build_sidebar(self) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("sidebar")
-        layout = QVBoxLayout(frame)
-        layout.setSpacing(10)
-        layout.setContentsMargins(0, 0, 0, 0)
+    def _build_risk_panel(self) -> QFrame:
+        panel = PanelFrame(
+            "Nivel de fatiga",
+            "Puntuación existente del detector, de 0 a 100",
+        )
+        self.risk_gauge = RiskGauge()
+        panel.body.addWidget(self.risk_gauge)
+        self.risk_hint = QLabel("0–39 normal  ·  40–69 atención  ·  70–100 alarma")
+        self.risk_hint.setObjectName("panelHint")
+        self.risk_hint.setAlignment(Qt.AlignCenter)
+        panel.body.addWidget(self.risk_hint)
+        return panel
 
-        self.status_card = StatCard("DRIVER STATUS", "No Face Detected")
-        self.ear_card = StatCard("EAR VALUE", "0.000")
-        self.mar_card = StatCard("MAR VALUE", "0.000")
-        self.body_lean_card = StatCard("BODY LEAN", "Center")
-        self.blink_card = StatCard("BLINK COUNT", "0")
-        self.fatigue_card = StatCard("FATIGUE %", "0%")
-        self.session_card = StatCard("SESSION TIME", "00:00:00")
-        self.confidence_card = StatCard("DETECTION CONFIDENCE", "0%")
-        self.alarm_card = StatCard("ALARM STATUS", "Silent")
-        self.face_card = StatCard("FACE DETECTED", "No")
-        self.head_card = StatCard("HEAD DIRECTION", "Center")
+    def _build_metrics_panel(self) -> QFrame:
+        panel = PanelFrame("Indicadores activos", "Solo métricas calculadas por el proyecto")
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.ear_tile = MetricTile("EAR", "0.000", "Umbral 0.21")
+        self.mar_tile = MetricTile("MAR", "0.000", "Umbral 0.60")
+        self.blink_tile = MetricTile("Parpadeos", "0", "En la sesión")
+        self.fatigue_tile = MetricTile("Fatiga", "0%", "Puntuación actual")
+        self.head_tile = MetricTile("Cabeza", "Center", "Dirección")
+        self.lean_tile = MetricTile("Cuerpo", "Center", "Postura")
+        tiles = [self.ear_tile, self.mar_tile, self.blink_tile,
+                 self.fatigue_tile, self.head_tile, self.lean_tile]
+        for index, tile in enumerate(tiles):
+            grid.addWidget(tile, index // 2, index % 2)
+        panel.body.addLayout(grid)
+        return panel
 
-        for card in (self.status_card, self.ear_card, self.mar_card,
-                     self.body_lean_card,
-                     self.blink_card, self.fatigue_card, self.session_card,
-                     self.confidence_card, self.alarm_card, self.face_card,
-                     self.head_card):
-            layout.addWidget(card)
+    def _build_history_panel(self) -> QFrame:
+        panel = PanelFrame("Apertura ocular (EAR) · últimos 60 s",
+                           "Historial de una métrica existente")
+        meta = QHBoxLayout()
+        meta.addStretch()
+        self.chart_meta = QLabel("EAR  ·  umbral 0.21")
+        self.chart_meta.setObjectName("chartMeta")
+        meta.addWidget(self.chart_meta)
+        panel.body.addLayout(meta)
 
-        layout.addStretch()
-        return frame
+        self.ear_chart = EarChartWidget()
+        panel.body.addWidget(self.ear_chart)
+        timeline_label = QLabel("Línea de estados de la sesión")
+        timeline_label.setObjectName("chartMeta")
+        panel.body.addWidget(timeline_label)
+        self.timeline = TimelineWidget()
+        panel.body.addWidget(self.timeline)
+
+        legend = QLabel("● Atento    ■ Parpadeo    ■ Bostezo / distracción    ■ Somnolencia / postura")
+        legend.setObjectName("legendLabel")
+        panel.body.addWidget(legend)
+        return panel
 
     def _build_event_log(self) -> QFrame:
-        frame = QFrame()
-        frame.setObjectName("logCard")
-        frame.setGraphicsEffect(make_shadow())
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(14, 10, 14, 10)
-
-        title = QLabel("REAL-TIME EVENT LOG")
-        title.setObjectName("logTitle")
-        layout.addWidget(title)
+        panel = PanelFrame("Registro de eventos", "Transiciones detectadas durante la sesión")
 
         self.event_list = QListWidget()
         self.event_list.setObjectName("eventList")
-        layout.addWidget(self.event_list)
-        return frame
+        self.event_list.setMinimumHeight(210)
+        panel.body.addWidget(self.event_list)
+        return panel
+
+    def _build_calibration_panel(self) -> QFrame:
+        panel = PanelFrame("Umbrales activos", "Valores guardados en config.json")
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.cal_ear = MetricTile("EAR", f"{self.app_settings.ear_threshold:.2f}", "cierre ocular")
+        self.cal_mar = MetricTile("MAR", f"{self.app_settings.mar_threshold:.2f}", "bostezo")
+        self.cal_forward = MetricTile("Adelante", f"{self.app_settings.lean_forward_threshold:.0f}°", "postura")
+        self.cal_lateral = MetricTile("Lateral", f"{self.app_settings.lean_lateral_threshold:.0f}°", "postura")
+        for index, tile in enumerate((self.cal_ear, self.cal_mar,
+                                      self.cal_forward, self.cal_lateral)):
+            grid.addWidget(tile, index // 2, index % 2)
+        panel.body.addLayout(grid)
+        return panel
+
+    def _build_rules_panel(self) -> QFrame:
+        panel = PanelFrame("Detecciones activas", "Reglas que sí están implementadas")
+        rules = [
+            ("Cierre ocular sostenido", "EAR bajo durante varios frames"),
+            ("Bostezo detectado", "MAR sobre el umbral"),
+            ("Dirección de cabeza", "Pose facial fuera del centro"),
+            ("Inclinación corporal", "Adelante o lateral marcada"),
+        ]
+        for title, description in rules:
+            row = QHBoxLayout()
+            dot = QLabel("●")
+            dot.setObjectName("activeDot")
+            row.addWidget(dot)
+            labels = QVBoxLayout()
+            labels.setSpacing(0)
+            label = QLabel(title)
+            label.setObjectName("ruleTitle")
+            detail = QLabel(description)
+            detail.setObjectName("ruleDetail")
+            labels.addWidget(label)
+            labels.addWidget(detail)
+            row.addLayout(labels, stretch=1)
+            active = QLabel("ACTIVA")
+            active.setObjectName("activeBadge")
+            row.addWidget(active)
+            panel.body.addLayout(row)
+        return panel
 
     # ------------------------------------------------------------------
     # Camera lifecycle
@@ -637,6 +945,115 @@ class MainWindow(QMainWindow):
         self.session_card.set_value(f"{hh:02d}:{mm:02d}:{ss:02d}")
 
     # ------------------------------------------------------------------
+    # Reference-dashboard updates
+    # ------------------------------------------------------------------
+    def _on_fps_ready(self, fps: float) -> None:
+        latency = 1000.0 / fps if fps > 0 else 0.0
+        self.fps_label.setText(f"{fps:.0f} FPS  ·  {latency:.0f} ms")
+
+    def _on_frame_ready(self, frame: np.ndarray, metrics: FrameMetrics) -> None:
+        self._render_frame(frame)
+        if metrics.face_found:
+            self._ear_history.append(metrics.ear)
+        self._status_history.append(metrics.status)
+        self._ear_history = self._ear_history[-120:]
+        self._status_history = self._status_history[-80:]
+        self.ear_chart.set_data(self._ear_history,
+                                self.app_settings.ear_threshold)
+        self.timeline.set_statuses(self._status_history)
+        self._update_sidebar(metrics)
+        self._handle_alarm_and_effects(metrics)
+        self._handle_event_transitions(metrics)
+        self.csv_logger.log(metrics)
+
+    def _update_sidebar(self, metrics: FrameMetrics) -> None:
+        status_color = STATUS_COLORS.get(metrics.status, COLOR_TEAL)
+        fatigue_color = COLOR_RED if metrics.fatigue_score > 70 else (
+            COLOR_ORANGE if metrics.fatigue_score > 40 else COLOR_TEAL
+        )
+        lean_color = COLOR_RED if metrics.status in ALERT_STATUSES else (
+            COLOR_ORANGE if metrics.body_lean_direction != "Center" else COLOR_TEAL
+        )
+
+        self.risk_gauge.set_value(metrics.fatigue_score)
+        self.ear_tile.set_value(
+            f"{metrics.ear:.3f}",
+            f"Umbral {self.app_settings.ear_threshold:.2f}",
+            status_color if metrics.ear < self.app_settings.ear_threshold else COLOR_TEXT,
+        )
+        self.mar_tile.set_value(
+            f"{metrics.mar:.3f}",
+            f"Umbral {self.app_settings.mar_threshold:.2f}",
+            COLOR_ORANGE if metrics.mar > self.app_settings.mar_threshold else COLOR_TEXT,
+        )
+        self.blink_tile.set_value(str(metrics.blink_count), "En la sesión")
+        self.fatigue_tile.set_value(f"{metrics.fatigue_score:.0f}%",
+                                    "Puntuación actual", fatigue_color)
+        self.head_tile.set_value(
+            metrics.head_direction,
+            "Dirección",
+            COLOR_TEAL if metrics.head_direction == "Center" else COLOR_ORANGE,
+        )
+
+        body_value = metrics.body_lean_direction
+        if body_value != "Center":
+            body_value = f"{body_value} {metrics.body_lean_angle:.0f}°"
+        self.lean_tile.set_value(body_value, "Postura", lean_color)
+        self.camera_status.setText(f"●  {metrics.status.value.upper()}")
+        self.camera_status.setStyleSheet(f"color: {status_color};")
+        self.pose_label.setText(
+            f"Cabeza: {metrics.head_direction}  ·  Cuerpo: {metrics.body_lean_direction}"
+        )
+        self.chart_meta.setText(
+            f"EAR  ·  umbral {self.app_settings.ear_threshold:.2f}  ·  "
+            f"confianza {metrics.confidence:.0f}%"
+        )
+
+    def _handle_alarm_and_effects(self, metrics: FrameMetrics) -> None:
+        if metrics.status in ALERT_STATUSES:
+            self.alarm.start()
+        else:
+            self.alarm.stop()
+
+        if metrics.status in ALERT_STATUSES and self._flash_state:
+            self.camera_status.setStyleSheet(
+                f"color: {COLOR_RED}; background-color: #3a2027;"
+            )
+        else:
+            color = STATUS_COLORS.get(metrics.status, COLOR_TEAL)
+            self.camera_status.setStyleSheet(f"color: {color};")
+
+    def _tick_clock_and_session(self) -> None:
+        self.time_label.setText(datetime.now().strftime("%H:%M:%S"))
+        elapsed = int(time.time() - self._session_start)
+        hh, rem = divmod(elapsed, 3600)
+        mm, ss = divmod(rem, 60)
+        self.session_label.setText(f"Sesión {hh:02d}:{mm:02d}:{ss:02d}")
+
+    def _open_logs_folder(self) -> None:
+        """Open the configured log directory without changing detection."""
+        directory = os.path.abspath(os.path.dirname(self.csv_logger.csv_path) or ".")
+        os.makedirs(directory, exist_ok=True)
+        if hasattr(os, "startfile"):
+            os.startfile(directory)
+        else:
+            self._log_event(f"Logs: {directory}")
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self.app_settings, self)
+        if dialog.exec_() == QDialog.Accepted:
+            self.app_settings = dialog.get_updated_settings()
+            self.app_settings.save()
+            self.alarm.set_volume(self.app_settings.alarm_volume)
+            self.alarm.set_enabled(self.app_settings.alarm_enabled)
+            self.camera_thread.update_detection_settings(self.app_settings)
+            self.cal_ear.set_value(f"{self.app_settings.ear_threshold:.2f}", "cierre ocular")
+            self.cal_mar.set_value(f"{self.app_settings.mar_threshold:.2f}", "bostezo")
+            self.cal_forward.set_value(f"{self.app_settings.lean_forward_threshold:.0f}°", "postura")
+            self.cal_lateral.set_value(f"{self.app_settings.lean_lateral_threshold:.0f}°", "postura")
+            self._log_event("Settings updated")
+
+    # ------------------------------------------------------------------
     # Settings
     # ------------------------------------------------------------------
     def _open_settings(self) -> None:
@@ -647,6 +1064,10 @@ class MainWindow(QMainWindow):
             self.alarm.set_volume(self.app_settings.alarm_volume)
             self.alarm.set_enabled(self.app_settings.alarm_enabled)
             self.camera_thread.update_detection_settings(self.app_settings)
+            self.cal_ear.set_value(f"{self.app_settings.ear_threshold:.2f}", "cierre ocular")
+            self.cal_mar.set_value(f"{self.app_settings.mar_threshold:.2f}", "bostezo")
+            self.cal_forward.set_value(f"{self.app_settings.lean_forward_threshold:.0f}°", "postura")
+            self.cal_lateral.set_value(f"{self.app_settings.lean_lateral_threshold:.0f}°", "postura")
             self._log_event("Settings updated")
 
     # ------------------------------------------------------------------
@@ -708,6 +1129,164 @@ class MainWindow(QMainWindow):
                 color: {COLOR_TEXT}; font-size: 13px;
             }}
             #eventList::item {{ padding: 4px 6px; }}
+        """)
+
+
+    def _apply_stylesheet(self) -> None:
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget#dashboard {{
+                background-color: {COLOR_BG};
+                color: {COLOR_TEXT};
+            }}
+            QWidget {{
+                font-family: 'Segoe UI', Arial, sans-serif;
+            }}
+            QScrollArea#dashboardScroll {{
+                background-color: {COLOR_BG};
+                border: none;
+            }}
+            QFrame#panel, QFrame#cameraPanel {{
+                background-color: #151d25;
+                border: 1px solid #2a3946;
+                border-radius: 14px;
+            }}
+            QLabel#brandIcon {{
+                color: {COLOR_TEAL};
+                background-color: #1c2a34;
+                border-radius: 10px;
+                font-size: 25px;
+                padding: 2px 9px;
+            }}
+            QLabel#pageTitle {{
+                color: {COLOR_TEXT};
+                font-size: 24px;
+                font-weight: 700;
+            }}
+            QLabel#engineBadge, QLabel#liveBadge, QLabel#fpsBadge,
+            QLabel#poseBadge {{
+                color: {COLOR_TEXT};
+                background-color: #17222c;
+                border: 1px solid #2d3d4b;
+                border-radius: 9px;
+                padding: 8px 12px;
+                font-size: 12px;
+            }}
+            QLabel#engineBadge {{ color: #cbd5df; }}
+            QLabel#clockLabel {{
+                color: #93a4b4;
+                font-size: 13px;
+                font-weight: 600;
+                padding: 0 5px;
+            }}
+            QPushButton#primaryButton, QPushButton#secondaryButton {{
+                border-radius: 9px;
+                padding: 10px 16px;
+                font-weight: 600;
+            }}
+            QPushButton#primaryButton {{
+                background-color: {COLOR_TEAL};
+                color: #06211f;
+                border: 1px solid {COLOR_TEAL};
+            }}
+            QPushButton#primaryButton:hover {{ background-color: #58e1cf; }}
+            QPushButton#secondaryButton {{
+                background-color: #17222c;
+                color: {COLOR_TEXT};
+                border: 1px solid #30404d;
+            }}
+            QPushButton#secondaryButton:hover {{ background-color: #22303b; }}
+            QLabel#panelTitle {{
+                color: {COLOR_TEXT};
+                font-size: 16px;
+                font-weight: 700;
+            }}
+            QLabel#panelSubtitle, QLabel#panelHint, QLabel#chartMeta,
+            QLabel#legendLabel {{
+                color: #8fa0af;
+                font-size: 11px;
+            }}
+            QLabel#cameraFeed {{
+                background-color: #090f14;
+                border: 1px solid #253541;
+                border-radius: 10px;
+                color: #8fa0af;
+                font-size: 14px;
+            }}
+            QLabel#cameraStatus {{
+                color: {COLOR_TEAL};
+                background-color: #122721;
+                border: 1px solid {COLOR_TEAL};
+                border-radius: 9px;
+                padding: 8px 14px;
+                font-size: 15px;
+                font-weight: 700;
+            }}
+            QFrame#metricTile {{
+                background-color: #1d2833;
+                border: none;
+                border-radius: 10px;
+            }}
+            QLabel#metricTitle {{
+                color: #91a1b0;
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.7px;
+            }}
+            QLabel#metricValue {{
+                color: {COLOR_TEXT};
+                font-size: 20px;
+                font-weight: 700;
+            }}
+            QLabel#metricHint {{
+                color: #8a9aa8;
+                font-size: 10px;
+            }}
+            QListWidget#eventList {{
+                background-color: #111a22;
+                border: none;
+                border-radius: 9px;
+                color: {COLOR_TEXT};
+                font-size: 12px;
+                padding: 4px;
+            }}
+            QListWidget#eventList::item {{ padding: 7px 6px; }}
+            QLabel#activeDot {{ color: {COLOR_TEAL}; font-size: 14px; }}
+            QLabel#ruleTitle {{ color: {COLOR_TEXT}; font-size: 12px; }}
+            QLabel#ruleDetail {{ color: #80919f; font-size: 10px; }}
+            QLabel#activeBadge {{
+                color: {COLOR_TEAL};
+                background-color: #12322f;
+                border-radius: 6px;
+                padding: 4px 7px;
+                font-size: 9px;
+                font-weight: 700;
+            }}
+            QDialog {{ background-color: #151d25; color: {COLOR_TEXT}; }}
+            QDialog QLabel {{ color: {COLOR_TEXT}; }}
+            QDoubleSpinBox, QSpinBox, QComboBox {{
+                background-color: #0f171e;
+                color: {COLOR_TEXT};
+                border: 1px solid #30404d;
+                border-radius: 5px;
+                padding: 4px;
+            }}
+            QCheckBox {{ color: {COLOR_TEXT}; }}
+            QDialog QPushButton {{
+                background-color: {COLOR_TEAL};
+                color: #06211f;
+                border-radius: 6px;
+                padding: 6px 14px;
+            }}
+            QScrollBar:vertical {{
+                background: #0f171e;
+                width: 10px;
+                margin: 0;
+            }}
+            QScrollBar::handle:vertical {{
+                background: #344755;
+                border-radius: 5px;
+                min-height: 30px;
+            }}
         """)
 
 
