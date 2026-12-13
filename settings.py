@@ -26,6 +26,9 @@ class AppSettings:
     detection_sensitivity: str = "medium"
     head_yaw_threshold: float = 18.0
     head_pitch_threshold: float = 15.0
+    lean_forward_threshold: float = 20.0
+    lean_lateral_threshold: float = 24.0
+    lean_consec_frames: int = 10
     log_csv_path: str = "logs/session_log.csv"
 
     @staticmethod

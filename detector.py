@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 import utils
-from mediapipe_detector import FaceMeshResult
+from mediapipe_detector import FaceMeshResult, PoseResult
 
 
 class DriverStatus(Enum):
@@ -30,6 +30,9 @@ class DriverStatus(Enum):
     YAWNING = "Yawning"
     DISTRACTED = "Distracted"
     DROWSY = "Drowsy"
+    LEANING_FORWARD = "Leaning Forward"
+    LEANING_LEFT = "Leaning Left"
+    LEANING_RIGHT = "Leaning Right"
 
 
 @dataclass
@@ -41,6 +44,9 @@ class DetectionSettings:
     head_yaw_threshold: float = 18.0
     head_pitch_threshold: float = 15.0
     sensitivity: str = "medium"           # low / medium / high
+    lean_forward_threshold: float = 20.0   # degrees toward the camera
+    lean_lateral_threshold: float = 24.0   # degrees to either side
+    lean_consec_frames: int = 10            # frames before posture alert
 
     def apply_sensitivity(self) -> None:
         """Adjust thresholds based on a simple sensitivity preset."""
@@ -64,6 +70,8 @@ class FrameMetrics:
     fatigue_score: float = 0.0
     status: DriverStatus = DriverStatus.NO_FACE
     head_direction: str = "Center"
+    body_lean_direction: str = "Center"
+    body_lean_angle: float = 0.0
     confidence: float = 0.0
     eyes_closed_frames: int = 0
     bbox: Optional[Tuple[int, int, int, int]] = None
@@ -95,16 +103,22 @@ class DrowsinessDetector:
         self._session_start = time.time()
         self._last_blink_time = 0.0
 
+        self._lean_candidate = "Center"
+        self._lean_frames = 0
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def process(self, face_result: FaceMeshResult) -> FrameMetrics:
+    def process(self, face_result: FaceMeshResult,
+                pose_result: Optional[PoseResult] = None) -> FrameMetrics:
         now = time.time()
 
         if not face_result.found:
             # Decay fatigue slowly when no face is visible, but don't reset.
             self._fatigue_score = utils.clamp(self._fatigue_score - 0.2, 0, 100)
+            self._lean_candidate = "Center"
+            self._lean_frames = 0
             return FrameMetrics(
                 timestamp=now,
                 face_found=False,
@@ -164,6 +178,30 @@ class DrowsinessDetector:
                 self.settings.head_pitch_threshold,
             )
 
+        # --- Torso lean tracking ----------------------------------------
+        body_lean_direction = "Center"
+        body_lean_angle = 0.0
+        if pose_result is not None and pose_result.found:
+            body_lean_direction, body_lean_angle = utils.classify_body_lean(
+                pose_result.landmarks,
+                self.settings.lean_forward_threshold,
+                self.settings.lean_lateral_threshold,
+            )
+
+        if body_lean_direction == "Center":
+            self._lean_candidate = "Center"
+            self._lean_frames = 0
+        elif body_lean_direction == self._lean_candidate:
+            self._lean_frames += 1
+        else:
+            self._lean_candidate = body_lean_direction
+            self._lean_frames = 1
+
+        body_lean_alert = (
+            body_lean_direction != "Center" and
+            self._lean_frames >= self.settings.lean_consec_frames
+        )
+
         # --- Fatigue score (0-100) ----------------------------------------
         # Combine: proportion of recent frames with low EAR + drowsy events
         # + yawn frequency, smoothed over time for a stable gauge reading.
@@ -185,6 +223,12 @@ class DrowsinessDetector:
         # --- Overall status -------------------------------------------------
         if is_drowsy_eyes:
             status = DriverStatus.DROWSY
+        elif body_lean_alert:
+            status = {
+                "Forward": DriverStatus.LEANING_FORWARD,
+                "Left": DriverStatus.LEANING_LEFT,
+                "Right": DriverStatus.LEANING_RIGHT,
+            }[body_lean_direction]
         elif is_yawning:
             status = DriverStatus.YAWNING
         elif head_direction != "Center":
@@ -217,6 +261,8 @@ class DrowsinessDetector:
             fatigue_score=self._fatigue_score,
             status=status,
             head_direction=head_direction,
+            body_lean_direction=body_lean_direction,
+            body_lean_angle=body_lean_angle,
             confidence=confidence,
             eyes_closed_frames=self._closed_frames,
             bbox=bbox,
@@ -240,3 +286,5 @@ class DrowsinessDetector:
         self._fatigue_score = 0.0
         self._session_start = time.time()
         self._last_blink_time = 0.0
+        self._lean_candidate = "Center"
+        self._lean_frames = 0

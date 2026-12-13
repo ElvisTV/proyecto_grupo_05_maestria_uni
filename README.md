@@ -10,6 +10,7 @@ A real-time, AI-powered driver drowsiness monitoring desktop application built w
 - Eye Aspect Ratio (EAR) based blink and prolonged-eye-closure detection
 - Mouth Aspect Ratio (MAR) based yawning detection
 - Head pose estimation (solvePnP) → Left / Right / Up / Down / Center
+- Body posture monitoring with MediaPipe Pose: pronounced forward and lateral leaning alerts
 - Driver status classification: Awake, Blinking, Sleepy, Yawning, Distracted, Drowsy, No Face Detected
 - Looping audible alarm that starts on drowsiness and stops automatically on eye reopening
 - Live FPS counter, session timer, blink counter, drowsiness counter, fatigue score (0–100%), detection confidence
@@ -64,6 +65,23 @@ apply immediately and are saved to `config.json`.
 
 Session data is written continuously to `logs/session_log.csv`, and discrete
 events (blinks, yawns, alerts) are written to `logs/session_log_events.csv`.
+
+## Body posture alerts
+
+The application also monitors the torso using the shoulder and hip landmarks
+from MediaPipe Pose. A forward lean or a pronounced lateral lean must remain
+over the configured threshold for several consecutive frames before it becomes
+an alert. This avoids triggering the alarm for small or momentary movements.
+
+The default posture settings are:
+
+- `lean_forward_threshold`: 20 degrees
+- `lean_lateral_threshold`: 24 degrees
+- `lean_consec_frames`: 10 frames
+
+Posture alerts activate the same audible alarm and red warning overlay used by
+the prolonged-eye-closure alert, while reporting the specific direction as
+`Leaning Forward`, `Leaning Left`, or `Leaning Right`.
 
 ## Replacing the Alarm Sound
 

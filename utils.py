@@ -41,6 +41,12 @@ MOUTH_OUTLINE: List[int] = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375,
 HEAD_POSE_IDX: List[int] = [1, 152, 33, 263, 61, 291]  # nose tip, chin,
 # left eye corner, right eye corner, left mouth corner, right mouth corner
 
+# MediaPipe Pose landmark indices used to estimate torso inclination.
+LEFT_SHOULDER_IDX = 11
+RIGHT_SHOULDER_IDX = 12
+LEFT_HIP_IDX = 23
+RIGHT_HIP_IDX = 24
+
 # Generic 3D model points (in an arbitrary unit, millimetres) corresponding
 # to HEAD_POSE_IDX, used for solvePnP.
 MODEL_3D_POINTS = np.array([
@@ -162,6 +168,61 @@ def classify_head_direction(pitch: float, yaw: float,
     if pitch < -pitch_thresh:
         return "Up"
     return "Center"
+
+
+def classify_body_lean(landmarks,
+                       forward_thresh: float = 20.0,
+                       lateral_thresh: float = 24.0,
+                       min_visibility: float = 0.55) -> Tuple[str, float]:
+    """Classify a pronounced torso lean from MediaPipe Pose landmarks.
+
+    The forward angle uses the relative z-depth of the shoulder and hip
+    centers: in MediaPipe, a more negative z is closer to the camera. The
+    lateral angle uses the shoulder/hip center offset in the image plane.
+    Returns (direction, angle), where direction is Center, Forward, Left or
+    Right. Missing or low-visibility landmarks return Center.
+    """
+    required = [
+        LEFT_SHOULDER_IDX, RIGHT_SHOULDER_IDX,
+        LEFT_HIP_IDX, RIGHT_HIP_IDX,
+    ]
+    if landmarks is None or len(landmarks) <= max(required):
+        return "Center", 0.0
+
+    points = [landmarks[idx] for idx in required]
+    if any(getattr(point, "visibility", 1.0) < min_visibility
+           for point in points):
+        return "Center", 0.0
+
+    left_shoulder, right_shoulder, left_hip, right_hip = points
+    shoulder_x = (left_shoulder.x + right_shoulder.x) / 2.0
+    shoulder_y = (left_shoulder.y + right_shoulder.y) / 2.0
+    shoulder_z = (getattr(left_shoulder, "z", 0.0) +
+                  getattr(right_shoulder, "z", 0.0)) / 2.0
+    hip_x = (left_hip.x + right_hip.x) / 2.0
+    hip_y = (left_hip.y + right_hip.y) / 2.0
+    hip_z = (getattr(left_hip, "z", 0.0) +
+             getattr(right_hip, "z", 0.0)) / 2.0
+
+    vertical_span = hip_y - shoulder_y
+    if vertical_span <= 0.0:
+        return "Center", 0.0
+
+    lateral_angle = math.degrees(math.atan2(
+        shoulder_x - hip_x, vertical_span
+    ))
+    forward_depth = max(0.0, hip_z - shoulder_z)
+    forward_angle = math.degrees(math.atan2(
+        forward_depth, vertical_span
+    ))
+
+    if forward_angle >= forward_thresh:
+        return "Forward", forward_angle
+    if lateral_angle >= lateral_thresh:
+        return "Right", lateral_angle
+    if lateral_angle <= -lateral_thresh:
+        return "Left", abs(lateral_angle)
+    return "Center", max(forward_angle, abs(lateral_angle))
 
 
 def clamp(value: float, low: float, high: float) -> float:

@@ -23,7 +23,10 @@ import numpy as np
 
 # MediaPipe must be loaded before PyQt5 on Windows. Some MediaPipe wheels
 # otherwise fail to load their native DLL when Qt has already been imported.
-from mediapipe_detector import MediaPipeFaceMeshDetector, FaceMeshResult
+from mediapipe_detector import (
+    MediaPipeFaceMeshDetector, FaceMeshResult,
+    MediaPipePoseDetector, PoseResult,
+)
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt5.QtGui import QImage, QPixmap, QFont, QColor
@@ -62,6 +65,16 @@ STATUS_COLORS = {
     DriverStatus.YAWNING: COLOR_ORANGE,
     DriverStatus.DISTRACTED: COLOR_ORANGE,
     DriverStatus.DROWSY: COLOR_RED,
+    DriverStatus.LEANING_FORWARD: COLOR_RED,
+    DriverStatus.LEANING_LEFT: COLOR_RED,
+    DriverStatus.LEANING_RIGHT: COLOR_RED,
+}
+
+ALERT_STATUSES = {
+    DriverStatus.DROWSY,
+    DriverStatus.LEANING_FORWARD,
+    DriverStatus.LEANING_LEFT,
+    DriverStatus.LEANING_RIGHT,
 }
 
 
@@ -102,10 +115,14 @@ class CameraThread(QThread):
             head_yaw_threshold=settings.head_yaw_threshold,
             head_pitch_threshold=settings.head_pitch_threshold,
             sensitivity=settings.detection_sensitivity,
+            lean_forward_threshold=settings.lean_forward_threshold,
+            lean_lateral_threshold=settings.lean_lateral_threshold,
+            lean_consec_frames=settings.lean_consec_frames,
         )
         det_settings.apply_sensitivity()
         self.detector = DrowsinessDetector(det_settings)
         self.face_mesh = MediaPipeFaceMeshDetector()
+        self.pose_detector = MediaPipePoseDetector()
 
     def update_detection_settings(self, settings: AppSettings) -> None:
         """Apply new thresholds live, without restarting the camera."""
@@ -116,6 +133,9 @@ class CameraThread(QThread):
         self.detector.settings.head_yaw_threshold = settings.head_yaw_threshold
         self.detector.settings.head_pitch_threshold = settings.head_pitch_threshold
         self.detector.settings.sensitivity = settings.detection_sensitivity
+        self.detector.settings.lean_forward_threshold = settings.lean_forward_threshold
+        self.detector.settings.lean_lateral_threshold = settings.lean_lateral_threshold
+        self.detector.settings.lean_consec_frames = settings.lean_consec_frames
         self.detector.settings.apply_sensitivity()
 
     def run(self) -> None:
@@ -147,7 +167,8 @@ class CameraThread(QThread):
 
             frame = cv2.flip(frame, 1)
             face_result = self.face_mesh.process(frame)
-            metrics = self.detector.process(face_result)
+            pose_result = self.pose_detector.process(frame)
+            metrics = self.detector.process(face_result, pose_result)
 
             annotated = self._draw_overlays(frame, face_result, metrics)
 
@@ -163,6 +184,7 @@ class CameraThread(QThread):
 
         cap.release()
         self.face_mesh.close()
+        self.pose_detector.close()
 
     def _draw_overlays(self, frame: np.ndarray, face_result: FaceMeshResult,
                         metrics: FrameMetrics) -> np.ndarray:
@@ -182,12 +204,12 @@ class CameraThread(QThread):
         for p in metrics.mouth_pts:
             cv2.circle(out, (int(p[0]), int(p[1])), 2, (255, 180, 0), -1)
 
-        if metrics.status == DriverStatus.DROWSY:
+        if metrics.status in ALERT_STATUSES:
             overlay = out.copy()
             cv2.rectangle(overlay, (0, 0), (out.shape[1], out.shape[0]),
                           (0, 0, 255), -1)
             out = cv2.addWeighted(overlay, 0.18, out, 0.82, 0)
-            text = "WAKE UP!"
+            text = "WAKE UP!" if metrics.status == DriverStatus.DROWSY else "STRAIGHTEN UP!"
             font = cv2.FONT_HERSHEY_SIMPLEX
             scale = 2.2
             thickness = 5
@@ -249,6 +271,23 @@ class SettingsDialog(QDialog):
         self.sensitivity_combo.setCurrentText(settings.detection_sensitivity)
         layout.addRow("Detection Sensitivity:", self.sensitivity_combo)
 
+        self.lean_forward_spin = QDoubleSpinBox()
+        self.lean_forward_spin.setRange(5.0, 60.0)
+        self.lean_forward_spin.setSingleStep(1.0)
+        self.lean_forward_spin.setValue(settings.lean_forward_threshold)
+        layout.addRow("Forward Lean Threshold (degrees):", self.lean_forward_spin)
+
+        self.lean_lateral_spin = QDoubleSpinBox()
+        self.lean_lateral_spin.setRange(10.0, 60.0)
+        self.lean_lateral_spin.setSingleStep(1.0)
+        self.lean_lateral_spin.setValue(settings.lean_lateral_threshold)
+        layout.addRow("Lateral Lean Threshold (degrees):", self.lean_lateral_spin)
+
+        self.lean_frames_spin = QSpinBox()
+        self.lean_frames_spin.setRange(3, 30)
+        self.lean_frames_spin.setValue(settings.lean_consec_frames)
+        layout.addRow("Lean Consecutive Frames:", self.lean_frames_spin)
+
         self.volume_slider = QSlider(Qt.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(int(settings.alarm_volume * 100))
@@ -287,6 +326,9 @@ class SettingsDialog(QDialog):
         self.settings.ear_threshold = self.ear_spin.value()
         self.settings.mar_threshold = self.mar_spin.value()
         self.settings.detection_sensitivity = self.sensitivity_combo.currentText()
+        self.settings.lean_forward_threshold = self.lean_forward_spin.value()
+        self.settings.lean_lateral_threshold = self.lean_lateral_spin.value()
+        self.settings.lean_consec_frames = self.lean_frames_spin.value()
         self.settings.alarm_volume = self.volume_slider.value() / 100.0
         self.settings.alarm_enabled = self.alarm_checkbox.isChecked()
         self.settings.camera_index = self.camera_spin.value()
@@ -428,6 +470,7 @@ class MainWindow(QMainWindow):
         self.status_card = StatCard("DRIVER STATUS", "No Face Detected")
         self.ear_card = StatCard("EAR VALUE", "0.000")
         self.mar_card = StatCard("MAR VALUE", "0.000")
+        self.body_lean_card = StatCard("BODY LEAN", "Center")
         self.blink_card = StatCard("BLINK COUNT", "0")
         self.fatigue_card = StatCard("FATIGUE %", "0%")
         self.session_card = StatCard("SESSION TIME", "00:00:00")
@@ -437,6 +480,7 @@ class MainWindow(QMainWindow):
         self.head_card = StatCard("HEAD DIRECTION", "Center")
 
         for card in (self.status_card, self.ear_card, self.mar_card,
+                     self.body_lean_card,
                      self.blink_card, self.fatigue_card, self.session_card,
                      self.confidence_card, self.alarm_card, self.face_card,
                      self.head_card):
@@ -508,6 +552,14 @@ class MainWindow(QMainWindow):
         self.status_card.set_value(metrics.status.value, color)
         self.ear_card.set_value(f"{metrics.ear:.3f}")
         self.mar_card.set_value(f"{metrics.mar:.3f}")
+        lean_value = metrics.body_lean_direction
+        if lean_value != "Center":
+            lean_value = f"{lean_value} ({metrics.body_lean_angle:.0f}°)"
+        self.body_lean_card.set_value(
+            lean_value,
+            COLOR_RED if metrics.status in ALERT_STATUSES else
+            (COLOR_ORANGE if lean_value != "Center" else COLOR_GREEN)
+        )
         self.blink_card.set_value(str(metrics.blink_count))
         self.fatigue_card.set_value(
             f"{metrics.fatigue_score:.0f}%",
@@ -525,14 +577,14 @@ class MainWindow(QMainWindow):
         )
 
     def _handle_alarm_and_effects(self, metrics: FrameMetrics) -> None:
-        if metrics.status == DriverStatus.DROWSY:
+        if metrics.status in ALERT_STATUSES:
             self.alarm.start()
             self.alarm_card.set_value("ALARM ACTIVE", COLOR_RED)
         else:
             self.alarm.stop()
             self.alarm_card.set_value("Silent", COLOR_SUBTEXT)
 
-        if metrics.status == DriverStatus.DROWSY and self._flash_state:
+        if metrics.status in ALERT_STATUSES and self._flash_state:
             self.status_card.setStyleSheet(
                 f"#statCard {{ background-color: {COLOR_RED}; border-radius: 10px; }}"
             )
@@ -551,6 +603,9 @@ class MainWindow(QMainWindow):
             DriverStatus.BLINKING: "Blink Detected",
             DriverStatus.YAWNING: "Yawning Detected",
             DriverStatus.DROWSY: "Drowsiness Alert!",
+            DriverStatus.LEANING_FORWARD: "Posture Alert: Leaning Forward",
+            DriverStatus.LEANING_LEFT: "Posture Alert: Leaning Left",
+            DriverStatus.LEANING_RIGHT: "Posture Alert: Leaning Right",
             DriverStatus.DISTRACTED: f"Driver Looking {metrics.head_direction}",
             DriverStatus.SLEEPY: "Driver Appears Sleepy",
             DriverStatus.NO_FACE: "Face Lost",
@@ -564,7 +619,7 @@ class MainWindow(QMainWindow):
     def _log_event(self, text: str) -> None:
         timestamp = datetime.now().strftime("%H:%M:%S")
         item = QListWidgetItem(f"[{timestamp}] {text}")
-        if "Alert" in text or "Drowsy" in text:
+        if "Alert" in text or "Drowsy" in text or "Posture" in text:
             item.setForeground(QColor(COLOR_RED))
         elif "Yawning" in text or "Sleepy" in text or "Looking" in text:
             item.setForeground(QColor(COLOR_ORANGE))
