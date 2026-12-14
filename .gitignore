@@ -15,3 +15,7 @@ session_log_events.csv
 
 # Configuración local de editores
 .vscode/
+
+# PyInstaller build outputs
+build/
+dist/

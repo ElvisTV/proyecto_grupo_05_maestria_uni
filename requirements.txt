@@ -3,3 +3,4 @@ mediapipe==0.10.18
 numpy==1.26.4
 PyQt5==5.15.11
 pygame==2.6.0
+msvc-runtime==14.51.36231

@@ -15,8 +15,12 @@ import os
 def _ensure_working_directory() -> None:
     """Make relative paths (config.json, alarm.wav, logs/) resolve correctly
     regardless of where the script is invoked from."""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(script_dir)
+    if getattr(sys, "frozen", False):
+        # PyInstaller onedir: keep writable config and logs beside the EXE.
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        app_dir = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(app_dir)
 
 
 def main() -> None:
